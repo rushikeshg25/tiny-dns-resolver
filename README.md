@@ -111,8 +111,8 @@ When the `decode_name` function encounters a byte with bits `7` and `6` set:
 1. Read the next byte to get the full 14-bit pointer.
 2. Store the current stream position.
 3. Jump (`seek`) to the pointer offset.
-4. Recursively read the name.
-5. Jump back and continue.
+4. Follow pointers iteratively and reject cycles or truncated labels.
+5. Resume immediately after the initial pointer. NS records use the full packet for pointer offsets.
 
 ## 5. Iterative vs Recursive Resolution Logic
 

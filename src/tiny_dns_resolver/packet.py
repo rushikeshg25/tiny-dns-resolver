@@ -40,37 +40,72 @@ class DNSRecord:
     class_: int
     ttl: int
     data: bytes
+    ns_name: bytes | None = None
 
     @classmethod
     def from_bytes(cls, reader: io.BytesIO):
         name = decode_name(reader)
-        type_, class_, ttl, data_len = struct.unpack("!HHIH", reader.read(10))
-        data = reader.read(data_len)
-        return cls(name, type_, class_, ttl, data)
+        type_, class_, ttl, data_len = struct.unpack("!HHIH", read_exact(reader, 10))
+        start = reader.tell()
+        data = read_exact(reader, data_len)
+        ns_name = None
+        if type_ == TYPE_NS:
+            # Pointers inside RDATA are relative to the whole packet.
+            reader.seek(start)
+            ns_name = decode_name(reader)
+            if reader.tell() != start + data_len:
+                raise ValueError("invalid NS record length")
+        if type_ == TYPE_A and class_ == CLASS_IN and data_len != 4:
+            raise ValueError("invalid IPv4 record length")
+        return cls(name, type_, class_, ttl, data, ns_name)
+
+
+def read_exact(reader: io.BytesIO, size: int) -> bytes:
+    data = reader.read(size)
+    if len(data) != size:
+        raise ValueError("truncated DNS packet")
+    return data
+
 
 def encode_name(domain: str) -> bytes:
-    parts = domain.encode("ascii").split(b".")
-    encoded = b"".join(struct.pack("!B", len(part)) + part for part in parts)
-    return encoded + b"\x00"
+    if domain in ("", "."):
+        return b"\0"
+    parts = domain.removesuffix(".").encode("ascii").split(b".")
+    if any(not 1 <= len(part) <= 63 for part in parts):
+        raise ValueError("invalid DNS label length")
+    encoded = b"".join(bytes([len(part)]) + part for part in parts) + b"\0"
+    if len(encoded) > 255:
+        raise ValueError("DNS name too long")
+    return encoded
+
 
 def decode_name(reader: io.BytesIO) -> bytes:
     parts = []
+    resume = None
+    seen = set()
+    size = 1  # Root terminator.
     while True:
-        length = reader.read(1)[0]
+        offset = reader.tell()
+        if offset in seen:
+            raise ValueError("cyclic DNS pointer")
+        seen.add(offset)
+        length = read_exact(reader, 1)[0]
         if length == 0:
             break
         if length & 0xC0 == 0xC0:
-            # Pointer compression
-            pointer_bytes = struct.pack("!B", length) + reader.read(1)
-            pointer = struct.unpack("!H", pointer_bytes)[0] & 0x3FFF
-            current_pos = reader.tell()
+            pointer = ((length & 0x3F) << 8) | read_exact(reader, 1)[0]
+            if resume is None:
+                resume = reader.tell()
             reader.seek(pointer)
-            result = decode_name(reader)
-            reader.seek(current_pos)
-            return b".".join(parts + [result])
-        else:
-             parts.append(reader.read(length))
+            continue
+        size += length + 1
+        if length > 63 or size > 255:
+            raise ValueError("invalid DNS name")
+        parts.append(read_exact(reader, length))
+    if resume is not None:
+        reader.seek(resume)
     return b".".join(parts)
+
 
 @dataclass
 class DNSPacket:
@@ -83,11 +118,11 @@ class DNSPacket:
     @classmethod
     def from_bytes(cls, data: bytes):
         reader = io.BytesIO(data)
-        header = DNSHeader.from_bytes(reader.read(12))
+        header = DNSHeader.from_bytes(read_exact(reader, 12))
         questions = []
         for _ in range(header.num_questions):
             name = decode_name(reader)
-            type_, class_ = struct.unpack("!HH", reader.read(4))
+            type_, class_ = struct.unpack("!HH", read_exact(reader, 4))
             questions.append(DNSQuestion(name, type_, class_))
         
         answers = [DNSRecord.from_bytes(reader) for _ in range(header.num_answers)]
